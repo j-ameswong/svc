@@ -4,15 +4,10 @@ A terminal UI for managing systemd services. Built as a student project and my f
 
 This is a learning project that gave me hands-on experience with systemd, terminal interfaces, and the process of directing an AI to build something useful.
 
-## Demo
 
-```
- svc — systemd service manager [system]
- /i Filter │ j/k ↑↓ │ g/G Top/Btm │ ^U/^D Half-pg │ l/Enter Select │ Tab Usr/Sys │ ^A All │ q Quit
- > bluetooth  (2/147)
- ● bluetooth.service                       (running)      Bluetooth service
- ○ bluetooth-mesh.service                  (dead)         Bluetooth Mesh service
-```
+https://github.com/user-attachments/assets/19a1b323-25f3-4d19-81bf-971b757e4c7c
+
+
 
 ## Features
 
