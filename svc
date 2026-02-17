@@ -4,14 +4,23 @@ svc - Fuzzy find and manage systemd services from the terminal.
 
 Usage: svc [--user] [--all]
 
-Controls:
-    Type        → fuzzy filter services
-    Up/Down     → navigate list
-    Enter       → select service → action menu
-    Tab         → toggle system / user services
-    Ctrl+A      → toggle showing all (including inactive) services
-    Esc         → back / quit
-    q           → quit (when not typing)
+Controls (normal mode):
+    j/k, ↑/↓    → navigate list
+    g/G          → jump to top / bottom
+    Ctrl+U/D     → half-page up / down
+    PgUp/PgDn    → full page up / down
+    l, Enter     → select service → action menu
+    /  or  i     → enter filter (insert) mode
+    Tab          → toggle system / user services
+    Ctrl+A       → toggle showing all (including inactive) services
+    q, Esc       → quit
+
+Controls (insert mode):
+    Type         → fuzzy filter services
+    Esc          → back to normal mode (keeps filter)
+
+Action menu:
+    h/q, Esc     → back to list
 """
 
 import curses
@@ -166,16 +175,21 @@ def draw_header(stdscr, width: int, user: bool, all_services: bool):
     mode = " [user]" if user else " [system]"
     show_all = " [all]" if all_services else ""
     title = f" svc — systemd service manager{mode}{show_all}"
-    help_text = " Filter │ ↑↓ Navigate │ Enter Select │ Tab User/Sys │ ^A All │ Esc/q Quit "
+    help_text = " /i Filter │ j/k ↑↓ │ g/G Top/Btm │ ^U/^D Half-pg │ l/Enter Select │ Tab Usr/Sys │ ^A All │ Esc/q Quit "
     stdscr.attron(curses.color_pair(C_HEADER))
     stdscr.addnstr(0, 0, title.ljust(width), width)
     stdscr.addnstr(1, 0, help_text.ljust(width), width)
     stdscr.attroff(curses.color_pair(C_HEADER))
 
 
-def draw_query(stdscr, row: int, query: str, match_count: int, total: int):
-    stdscr.addstr(row, 0, " > ", curses.color_pair(C_QUERY) | curses.A_BOLD)
-    stdscr.addstr(query)
+def draw_query(stdscr, row: int, query: str, match_count: int, total: int,
+               insert_mode: bool):
+    if insert_mode:
+        stdscr.addstr(row, 0, " / ", curses.color_pair(C_QUERY) | curses.A_BOLD)
+        stdscr.addstr(query)
+    else:
+        stdscr.addstr(row, 0, " > ", curses.A_DIM)
+        stdscr.addstr(query, curses.A_DIM)
     info = f"  ({match_count}/{total})"
     stdscr.addstr(info, curses.A_DIM)
 
@@ -286,7 +300,7 @@ def show_action_menu(stdscr, svc: Service, user: bool) -> bool:
 
         row += 1
         if row < height:
-            stdscr.addstr(row, 1, "Press a key to run an action, or Esc to go back.",
+            stdscr.addstr(row, 1, "Press a key to run an action, or h/q/Esc to go back.",
                           curses.A_DIM)
 
         stdscr.refresh()
@@ -294,7 +308,7 @@ def show_action_menu(stdscr, svc: Service, user: bool) -> bool:
         # ── Input ──
         key = stdscr.getch()
 
-        if key == 27:  # Esc
+        if key == 27 or key == ord("h") or key == ord("q"):  # Esc/h/q → back
             return True
 
         ch = chr(key) if 0 <= key < 256 else ""
@@ -343,12 +357,13 @@ def show_running_action(stdscr, action: str, unit: str, user: bool, width: int, 
 
 def main_loop(stdscr, user: bool, all_services: bool):
     init_colours()
-    curses.curs_set(1)       # show cursor in the search bar
+    curses.curs_set(0)       # start in normal mode, no cursor
     stdscr.timeout(50)       # non-blocking getch so we can handle resize
 
     query = ""
     selected = 0
     scroll_offset = 0
+    insert_mode = False
 
     services = get_services(user, all_services)
     filtered = fuzzy_filter(query, services)
@@ -365,7 +380,8 @@ def main_loop(stdscr, user: bool, all_services: bool):
 
         # ── Draw ──
         draw_header(stdscr, width, user, all_services)
-        draw_query(stdscr, QUERY_ROW, query, len(filtered), len(services))
+        draw_query(stdscr, QUERY_ROW, query, len(filtered), len(services),
+                   insert_mode)
 
         # Clamp selection & scrolling
         if len(filtered) == 0:
@@ -382,11 +398,15 @@ def main_loop(stdscr, user: bool, all_services: bool):
         draw_service_list(stdscr, filtered, selected, LIST_START, list_height,
                           width, scroll_offset)
 
-        # Place cursor at end of query
-        try:
-            stdscr.move(QUERY_ROW, 3 + len(query))
-        except curses.error:
-            pass
+        # Place cursor at end of query in insert mode
+        if insert_mode:
+            curses.curs_set(1)
+            try:
+                stdscr.move(QUERY_ROW, 3 + len(query))
+            except curses.error:
+                pass
+        else:
+            curses.curs_set(0)
 
         stdscr.refresh()
 
@@ -395,52 +415,81 @@ def main_loop(stdscr, user: bool, all_services: bool):
         if key == -1:
             continue  # timeout, just redraw (handles terminal resize)
 
-        if key == 27:  # Esc → quit
-            break
-        elif key == curses.KEY_UP:
-            selected = max(0, selected - 1)
-        elif key == curses.KEY_DOWN:
-            selected = min(len(filtered) - 1, selected + 1)
-        elif key == curses.KEY_PPAGE:  # Page Up
-            selected = max(0, selected - list_height)
-        elif key == curses.KEY_NPAGE:  # Page Down
-            selected = min(len(filtered) - 1, selected + list_height)
-        elif key == 9:  # Tab → toggle user/system
-            user = not user
-            query = ""
-            selected = 0
-            scroll_offset = 0
-            services = get_services(user, all_services)
-            filtered = fuzzy_filter(query, services)
-        elif key == 1:  # Ctrl+A → toggle all services
-            all_services = not all_services
-            selected = 0
-            scroll_offset = 0
-            services = get_services(user, all_services)
-            filtered = fuzzy_filter(query, services)
-        elif key in (curses.KEY_ENTER, 10, 13):
-            if filtered:
-                go_back = show_action_menu(stdscr, filtered[selected], user)
-                if go_back:
-                    # Refresh service list in case state changed
-                    services = get_services(user, all_services)
+        half_page = max(1, list_height // 2)
+
+        if insert_mode:
+            # ── Insert mode: keys go to the query ──
+            if key == 27:  # Esc → back to normal mode
+                insert_mode = False
+            elif key in (curses.KEY_BACKSPACE, 127, 8):
+                if query:
+                    query = query[:-1]
+                    selected = 0
+                    scroll_offset = 0
                     filtered = fuzzy_filter(query, services)
-                    curses.curs_set(1)
                 else:
-                    break
-        elif key in (curses.KEY_BACKSPACE, 127, 8):
-            if query:
-                query = query[:-1]
+                    insert_mode = False  # backspace on empty query exits insert mode
+            elif key in (curses.KEY_ENTER, 10, 13):
+                insert_mode = False  # confirm filter, back to normal
+            elif key == curses.KEY_UP:
+                selected = max(0, selected - 1)
+            elif key == curses.KEY_DOWN:
+                selected = min(len(filtered) - 1, selected + 1)
+            elif 32 <= key < 127:
+                query += chr(key)
                 selected = 0
                 scroll_offset = 0
                 filtered = fuzzy_filter(query, services)
-        elif key == ord("q") and not query:
-            break  # 'q' quits only when the search bar is empty
-        elif 32 <= key < 127:
-            query += chr(key)
-            selected = 0
-            scroll_offset = 0
-            filtered = fuzzy_filter(query, services)
+        else:
+            # ── Normal mode: keys are commands ──
+            if key == 27 or key == ord("q"):  # Esc/q → quit
+                break
+            elif key == ord("/") or key == ord("i"):  # enter insert mode
+                insert_mode = True
+            elif key == ord("k") or key == curses.KEY_UP:
+                selected = max(0, selected - 1)
+            elif key == ord("j") or key == curses.KEY_DOWN:
+                selected = min(len(filtered) - 1, selected + 1)
+            elif key == curses.KEY_PPAGE:  # Page Up
+                selected = max(0, selected - list_height)
+            elif key == curses.KEY_NPAGE:  # Page Down
+                selected = min(len(filtered) - 1, selected + list_height)
+            elif key == 21:  # Ctrl+U → half page up
+                selected = max(0, selected - half_page)
+            elif key == 4:  # Ctrl+D → half page down
+                selected = min(len(filtered) - 1, selected + half_page)
+            elif key == ord("g"):  # g → top of list
+                selected = 0
+            elif key == ord("G"):  # G → bottom of list
+                selected = max(0, len(filtered) - 1)
+            elif key == 9:  # Tab → toggle user/system
+                user = not user
+                query = ""
+                selected = 0
+                scroll_offset = 0
+                services = get_services(user, all_services)
+                filtered = fuzzy_filter(query, services)
+            elif key == 1:  # Ctrl+A → toggle all services
+                all_services = not all_services
+                selected = 0
+                scroll_offset = 0
+                services = get_services(user, all_services)
+                filtered = fuzzy_filter(query, services)
+            elif key in (curses.KEY_ENTER, 10, 13) or key == ord("l"):
+                if filtered:
+                    go_back = show_action_menu(stdscr, filtered[selected], user)
+                    if go_back:
+                        # Refresh service list in case state changed
+                        services = get_services(user, all_services)
+                        filtered = fuzzy_filter(query, services)
+                    else:
+                        break
+            elif key in (curses.KEY_BACKSPACE, 127, 8):
+                if query:
+                    query = query[:-1]
+                    selected = 0
+                    scroll_offset = 0
+                    filtered = fuzzy_filter(query, services)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
