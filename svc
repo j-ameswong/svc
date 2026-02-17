@@ -188,7 +188,10 @@ def draw_service_list(stdscr, services: list[Service], selected: int,
 
         if idx >= len(services):
             # Clear remaining rows
-            stdscr.addnstr(row, 0, " " * width, width)
+            try:
+                stdscr.addnstr(row, 0, " " * width, width)
+            except curses.error:
+                pass
             continue
 
         svc = services[idx]
@@ -206,17 +209,20 @@ def draw_service_list(stdscr, services: list[Service], selected: int,
         sub_display = f"({svc.sub})"
         line = f" {marker} {svc.unit:<40s} {sub_display:<14s} {svc.description}"
 
-        if is_selected:
-            attr = curses.color_pair(C_SELECTED) | curses.A_BOLD
-            stdscr.attron(attr)
-            stdscr.addnstr(row, 0, line.ljust(width), width)
-            stdscr.attroff(attr)
-        else:
-            stdscr.addnstr(row, 0, " ", 1)
-            # Draw marker in colour, rest in normal
-            stdscr.addstr(row, 1, marker, curses.color_pair(marker_colour) | curses.A_BOLD)
-            rest = line[2:]  # skip the " ●" we already drew
-            stdscr.addnstr(row, 2, rest, width - 2)
+        try:
+            if is_selected:
+                attr = curses.color_pair(C_SELECTED) | curses.A_BOLD
+                stdscr.attron(attr)
+                stdscr.addnstr(row, 0, line.ljust(width), width)
+                stdscr.attroff(attr)
+            else:
+                stdscr.addnstr(row, 0, " ", 1)
+                # Draw marker in colour, rest in normal
+                stdscr.addstr(row, 1, marker, curses.color_pair(marker_colour) | curses.A_BOLD)
+                rest = line[2:]  # skip the " ●" we already drew
+                stdscr.addnstr(row, 2, rest, width - 2)
+        except curses.error:
+            pass
 
 
 # ── Action menu (after selecting a service) ───────────────────────────────────
