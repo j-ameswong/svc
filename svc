@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""
+svc - Fuzzy find and manage systemd services from the terminal.
+
+Usage: svc [--user] [--all]
+
+Controls:
+    Type        → fuzzy filter services
+    Up/Down     → navigate list
+    Enter       → select service → action menu
+    Esc         → back / quit
+    q           → quit (when not typing)
+"""
+
+import curses
+import subprocess
+import sys
+import argparse
+from dataclasses import dataclass
+
+
+# ── Data ──────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class Service:
+    unit: str           # e.g. "bluetooth.service"
+    load: str           # e.g. "loaded"
+    active: str         # e.g. "active"
+    sub: str            # e.g. "running"
+    description: str
+
+
+def get_services(user: bool = False, all_services: bool = False) -> list[Service]:
+    """Fetch the list of systemd services via systemctl."""
+    cmd = ["systemctl", "list-units", "--type=service", "--no-pager", "--no-legend", "--plain"]
+    if user:
+        cmd.append("--user")
+    if all_services:
+        cmd.append("--all")
+
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    services = []
+
+    for line in result.stdout.strip().splitlines():
+        # Each line: UNIT LOAD ACTIVE SUB DESCRIPTION...
+        parts = line.split(None, 4)
+        if len(parts) >= 4:
+            services.append(Service(
+                unit=parts[0],
+                load=parts[1],
+                active=parts[2],
+                sub=parts[3],
+                description=parts[4] if len(parts) > 4 else "",
+            ))
+
+    return services
+
+
+def get_service_status(unit: str, user: bool = False) -> str:
+    """Get the full `systemctl status` output for a service."""
+    cmd = ["systemctl", "status", unit, "--no-pager"]
+    if user:
+        cmd.append("--user")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    return result.stdout + result.stderr
+
+
+def run_systemctl(action: str, unit: str, user: bool = False) -> tuple[bool, str]:
+    """Run a systemctl action (start, stop, enable, etc.) and return (success, output)."""
+    cmd = ["sudo", "systemctl", action, unit]
+    if user:
+        # --user services don't need sudo
+        cmd = ["systemctl", "--user", action, unit]
+
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    output = result.stdout + result.stderr
+    return result.returncode == 0, output.strip()
+
+
+# ── Fuzzy matching ────────────────────────────────────────────────────────────
+
+
+def fuzzy_score(query: str, text: str) -> int | None:
+    """
+    Simple fuzzy match: checks if all characters in `query` appear in `text`
+    in order (case-insensitive). Returns a score (lower = better match) based
+    on how tightly the characters cluster together and whether they appear at
+    word boundaries. Returns None if there's no match.
+
+    Scoring breakdown:
+      - Each gap between matched characters adds to the score.
+      - Matching at the start of the string or right after a separator
+        (like '.', '-', '_') gives a bonus (subtracts from score).
+    """
+    query = query.lower()
+    text = text.lower()
+
+    qi = 0          # index into query
+    last_match = -1
+    score = 0
+
+    for ti, ch in enumerate(text):
+        if qi < len(query) and ch == query[qi]:
+            # Penalise gaps between consecutive matched chars
+            if last_match >= 0:
+                gap = ti - last_match - 1
+                score += gap
+            # Bonus for matching at word boundaries
+            if ti == 0 or text[ti - 1] in ".-_/ ":
+                score -= 5
+            last_match = ti
+            qi += 1
+
+    if qi == len(query):
+        return score  # all query chars were found in order
+    return None       # not a match
+
+
+def fuzzy_filter(query: str, services: list[Service]) -> list[Service]:
+    """Filter and sort services by fuzzy match score against the unit name."""
+    if not query:
+        return services
+
+    scored = []
+    for svc in services:
+        s = fuzzy_score(query, svc.unit)
+        if s is not None:
+            scored.append((s, svc))
+
+    scored.sort(key=lambda x: x[0])
+    return [svc for _, svc in scored]
+
+
+# ── UI helpers ────────────────────────────────────────────────────────────────
+
+
+# Colour pair IDs
+C_NORMAL = 0
+C_HEADER = 1
+C_SELECTED = 2
+C_ACTIVE = 3
+C_INACTIVE = 4
+C_QUERY = 5
+C_STATUS_OK = 6
+C_STATUS_ERR = 7
+C_ACTION = 8
+
+
+def init_colours():
+    curses.start_color()
+    curses.use_default_colors()
+    curses.init_pair(C_HEADER,     curses.COLOR_BLACK,   curses.COLOR_CYAN)
+    curses.init_pair(C_SELECTED,   curses.COLOR_BLACK,   curses.COLOR_WHITE)
+    curses.init_pair(C_ACTIVE,     curses.COLOR_GREEN,   -1)
+    curses.init_pair(C_INACTIVE,   curses.COLOR_RED,     -1)
+    curses.init_pair(C_QUERY,      curses.COLOR_CYAN,    -1)
+    curses.init_pair(C_STATUS_OK,  curses.COLOR_GREEN,   -1)
+    curses.init_pair(C_STATUS_ERR, curses.COLOR_RED,     -1)
+    curses.init_pair(C_ACTION,     curses.COLOR_YELLOW,  -1)
+
+
+def draw_header(stdscr, width: int, user: bool):
+    mode = " (--user) " if user else ""
+    title = f" svc — systemd service manager{mode}"
+    help_text = " Type to filter │ ↑↓ Navigate │ Enter Select │ Esc/q Quit "
+    stdscr.attron(curses.color_pair(C_HEADER))
+    stdscr.addnstr(0, 0, title.ljust(width), width)
+    stdscr.addnstr(1, 0, help_text.ljust(width), width)
+    stdscr.attroff(curses.color_pair(C_HEADER))
+
+
+def draw_query(stdscr, row: int, query: str, match_count: int, total: int):
+    stdscr.addstr(row, 0, " > ", curses.color_pair(C_QUERY) | curses.A_BOLD)
+    stdscr.addstr(query)
+    info = f"  ({match_count}/{total})"
+    stdscr.addstr(info, curses.A_DIM)
+
+
+def draw_service_list(stdscr, services: list[Service], selected: int,
+                      start_row: int, max_rows: int, width: int, scroll_offset: int):
+    """Draw the visible portion of the service list."""
+    for i in range(max_rows):
+        idx = scroll_offset + i
+        row = start_row + i
+        if row >= curses.LINES:
+            break
+
+        if idx >= len(services):
+            # Clear remaining rows
+            stdscr.addnstr(row, 0, " " * width, width)
+            continue
+
+        svc = services[idx]
+        is_selected = (idx == selected)
+
+        # Build the display line:  ● unit_name   (sub_state)   description
+        if svc.active == "active":
+            marker = "●"
+            marker_colour = C_ACTIVE
+        else:
+            marker = "○"
+            marker_colour = C_INACTIVE
+
+        # Compose the line content
+        sub_display = f"({svc.sub})"
+        line = f" {marker} {svc.unit:<40s} {sub_display:<14s} {svc.description}"
+
+        if is_selected:
+            attr = curses.color_pair(C_SELECTED) | curses.A_BOLD
+            stdscr.attron(attr)
+            stdscr.addnstr(row, 0, line.ljust(width), width)
+            stdscr.attroff(attr)
+        else:
+            stdscr.addnstr(row, 0, " ", 1)
+            # Draw marker in colour, rest in normal
+            stdscr.addstr(row, 1, marker, curses.color_pair(marker_colour) | curses.A_BOLD)
+            rest = line[2:]  # skip the " ●" we already drew
+            stdscr.addnstr(row, 2, rest, width - 2)
+
+
+# ── Action menu (after selecting a service) ───────────────────────────────────
+
+
+ACTIONS = [
+    ("s", "start",   "Start the service"),
+    ("S", "stop",    "Stop the service"),
+    ("r", "restart", "Restart the service"),
+    ("e", "enable",  "Enable the service (start on boot)"),
+    ("d", "disable", "Disable the service (don't start on boot)"),
+    ("R", "reload",  "Reload the service configuration"),
+]
+
+
+def show_action_menu(stdscr, svc: Service, user: bool) -> bool:
+    """
+    Show the action menu for a selected service.
+    Returns True if the user wants to go back to the list, False to quit entirely.
+    """
+    curses.curs_set(0)
+
+    while True:
+        stdscr.clear()
+        height, width = stdscr.getmaxyx()
+
+        # ── Header ──
+        title = f" Service: {svc.unit} "
+        stdscr.attron(curses.color_pair(C_HEADER))
+        stdscr.addnstr(0, 0, title.ljust(width), width)
+        stdscr.attroff(curses.color_pair(C_HEADER))
+
+        # ── Status ──
+        status = get_service_status(svc.unit, user)
+        status_lines = status.splitlines()
+        row = 2
+        stdscr.addstr(row, 1, "Status:", curses.A_BOLD)
+        row += 1
+        for line in status_lines:
+            if row >= height - len(ACTIONS) - 4:
+                stdscr.addnstr(row, 3, "...(truncated)", width - 4, curses.A_DIM)
+                row += 1
+                break
+            stdscr.addnstr(row, 3, line, width - 4)
+            row += 1
+
+        # ── Actions ──
+        row += 1
+        stdscr.addstr(row, 1, "Actions:", curses.A_BOLD)
+        row += 1
+        for key, action, desc in ACTIONS:
+            if row >= height - 1:
+                break
+            stdscr.addstr(row, 3, f"[{key}]", curses.color_pair(C_ACTION) | curses.A_BOLD)
+            stdscr.addstr(f" {action:<10s} ")
+            stdscr.addstr(desc, curses.A_DIM)
+            row += 1
+
+        row += 1
+        if row < height:
+            stdscr.addstr(row, 1, "Press a key to run an action, or Esc to go back.",
+                          curses.A_DIM)
+
+        stdscr.refresh()
+
+        # ── Input ──
+        key = stdscr.getch()
+
+        if key == 27:  # Esc
+            return True
+
+        ch = chr(key) if 0 <= key < 256 else ""
+        matched_action = None
+        for hotkey, action, _ in ACTIONS:
+            if ch == hotkey:
+                matched_action = action
+                break
+
+        if matched_action:
+            show_running_action(stdscr, matched_action, svc.unit, user, width, height)
+
+
+def show_running_action(stdscr, action: str, unit: str, user: bool, width: int, height: int):
+    """Execute a systemctl action and show the result."""
+    stdscr.clear()
+    stdscr.addstr(1, 1, f"Running: systemctl {action} {unit} ...", curses.A_BOLD)
+    stdscr.refresh()
+
+    success, output = run_systemctl(action, unit, user)
+
+    stdscr.clear()
+    if success:
+        stdscr.addstr(1, 1, f"✓ systemctl {action} {unit}",
+                       curses.color_pair(C_STATUS_OK) | curses.A_BOLD)
+    else:
+        stdscr.addstr(1, 1, f"✗ systemctl {action} {unit}",
+                       curses.color_pair(C_STATUS_ERR) | curses.A_BOLD)
+
+    row = 3
+    for line in output.splitlines():
+        if row >= height - 2:
+            break
+        stdscr.addnstr(row, 3, line, width - 4)
+        row += 1
+
+    row += 1
+    if row < height:
+        stdscr.addstr(row, 1, "Press any key to continue...", curses.A_DIM)
+    stdscr.refresh()
+    stdscr.getch()
+
+
+# ── Main loop ─────────────────────────────────────────────────────────────────
+
+
+def main_loop(stdscr, user: bool, all_services: bool):
+    init_colours()
+    curses.curs_set(1)       # show cursor in the search bar
+    stdscr.timeout(50)       # non-blocking getch so we can handle resize
+
+    query = ""
+    selected = 0
+    scroll_offset = 0
+
+    services = get_services(user, all_services)
+    filtered = fuzzy_filter(query, services)
+
+    while True:
+        height, width = stdscr.getmaxyx()
+        stdscr.erase()
+
+        # Layout constants
+        HEADER_ROWS = 2
+        QUERY_ROW = HEADER_ROWS + 1
+        LIST_START = QUERY_ROW + 1
+        list_height = height - LIST_START
+
+        # ── Draw ──
+        draw_header(stdscr, width, user)
+        draw_query(stdscr, QUERY_ROW, query, len(filtered), len(services))
+
+        # Clamp selection & scrolling
+        if len(filtered) == 0:
+            selected = 0
+            scroll_offset = 0
+        else:
+            selected = max(0, min(selected, len(filtered) - 1))
+            # Ensure the selected item is visible
+            if selected < scroll_offset:
+                scroll_offset = selected
+            elif selected >= scroll_offset + list_height:
+                scroll_offset = selected - list_height + 1
+
+        draw_service_list(stdscr, filtered, selected, LIST_START, list_height,
+                          width, scroll_offset)
+
+        # Place cursor at end of query
+        try:
+            stdscr.move(QUERY_ROW, 3 + len(query))
+        except curses.error:
+            pass
+
+        stdscr.refresh()
+
+        # ── Input ──
+        key = stdscr.getch()
+        if key == -1:
+            continue  # timeout, just redraw (handles terminal resize)
+
+        if key == 27:  # Esc → quit
+            break
+        elif key == curses.KEY_UP:
+            selected = max(0, selected - 1)
+        elif key == curses.KEY_DOWN:
+            selected = min(len(filtered) - 1, selected + 1)
+        elif key == curses.KEY_PPAGE:  # Page Up
+            selected = max(0, selected - list_height)
+        elif key == curses.KEY_NPAGE:  # Page Down
+            selected = min(len(filtered) - 1, selected + list_height)
+        elif key in (curses.KEY_ENTER, 10, 13):
+            if filtered:
+                go_back = show_action_menu(stdscr, filtered[selected], user)
+                if go_back:
+                    # Refresh service list in case state changed
+                    services = get_services(user, all_services)
+                    filtered = fuzzy_filter(query, services)
+                    curses.curs_set(1)
+                else:
+                    break
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            if query:
+                query = query[:-1]
+                selected = 0
+                scroll_offset = 0
+                filtered = fuzzy_filter(query, services)
+        elif key == ord("q") and not query:
+            break  # 'q' quits only when the search bar is empty
+        elif 32 <= key < 127:
+            query += chr(key)
+            selected = 0
+            scroll_offset = 0
+            filtered = fuzzy_filter(query, services)
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Fuzzy find and manage systemd services.",
+        epilog="Controls: type to filter, ↑↓ navigate, Enter select, Esc quit",
+    )
+    parser.add_argument("--user", action="store_true",
+                        help="Manage user services instead of system services")
+    parser.add_argument("--all", "-a", action="store_true",
+                        help="Show all services, including inactive ones")
+    args = parser.parse_args()
+
+    try:
+        curses.wrapper(lambda stdscr: main_loop(stdscr, args.user, args.all))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
