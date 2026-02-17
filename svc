@@ -8,6 +8,8 @@ Controls:
     Type        → fuzzy filter services
     Up/Down     → navigate list
     Enter       → select service → action menu
+    Tab         → toggle system / user services
+    Ctrl+A      → toggle showing all (including inactive) services
     Esc         → back / quit
     q           → quit (when not typing)
 """
@@ -160,10 +162,11 @@ def init_colours():
     curses.init_pair(C_ACTION,     curses.COLOR_YELLOW,  -1)
 
 
-def draw_header(stdscr, width: int, user: bool):
-    mode = " (--user) " if user else ""
-    title = f" svc — systemd service manager{mode}"
-    help_text = " Type to filter │ ↑↓ Navigate │ Enter Select │ Esc/q Quit "
+def draw_header(stdscr, width: int, user: bool, all_services: bool):
+    mode = " [user]" if user else " [system]"
+    show_all = " [all]" if all_services else ""
+    title = f" svc — systemd service manager{mode}{show_all}"
+    help_text = " Filter │ ↑↓ Navigate │ Enter Select │ Tab User/Sys │ ^A All │ Esc/q Quit "
     stdscr.attron(curses.color_pair(C_HEADER))
     stdscr.addnstr(0, 0, title.ljust(width), width)
     stdscr.addnstr(1, 0, help_text.ljust(width), width)
@@ -361,7 +364,7 @@ def main_loop(stdscr, user: bool, all_services: bool):
         list_height = height - LIST_START
 
         # ── Draw ──
-        draw_header(stdscr, width, user)
+        draw_header(stdscr, width, user, all_services)
         draw_query(stdscr, QUERY_ROW, query, len(filtered), len(services))
 
         # Clamp selection & scrolling
@@ -402,6 +405,19 @@ def main_loop(stdscr, user: bool, all_services: bool):
             selected = max(0, selected - list_height)
         elif key == curses.KEY_NPAGE:  # Page Down
             selected = min(len(filtered) - 1, selected + list_height)
+        elif key == 9:  # Tab → toggle user/system
+            user = not user
+            query = ""
+            selected = 0
+            scroll_offset = 0
+            services = get_services(user, all_services)
+            filtered = fuzzy_filter(query, services)
+        elif key == 1:  # Ctrl+A → toggle all services
+            all_services = not all_services
+            selected = 0
+            scroll_offset = 0
+            services = get_services(user, all_services)
+            filtered = fuzzy_filter(query, services)
         elif key in (curses.KEY_ENTER, 10, 13):
             if filtered:
                 go_back = show_action_menu(stdscr, filtered[selected], user)
